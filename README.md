@@ -10,7 +10,7 @@ a pitch, how to hear high and low, left and right, batting practice with real ti
 bad pitch go, the power swing, pitching with the meter, the manager keys and the concession
 stand. Every step waits for you. It is on the home screen any time (key 7).
 
-## Two ways to play
+## Ways to play
 
 - **Play ball.** You bat and pitch every pitch yourself.
   - Batting: after the windup you hear the ball coming. Its sound moves from left to right
@@ -21,8 +21,18 @@ stand. Every step waits for you. It is on the home screen any time (key 7).
     keys or the number pad choose the spot, like a phone keypad: 7, 8, 9 high, 1, 2, 3 low.
     Going past the edge aims just off the plate. Press Space to start the meter, and Space
     again when its tone is highest.
+- **Just bat.** You bat, and the computer pitches for your team, quickly.
+- **Just pitch.** You pitch, and the computer bats for your team, quickly.
 - **Manager.** You run the team and listen while the announcers call the game: steal (T),
   bunt (B), take a pitch (K), intentional walk (W) and pitching changes (P).
+
+## The batting cages
+
+A pitching machine throws to you, and nothing counts in your season. Choose fastballs only or
+every kind of pitch, a speed from 55 to 95 miles an hour, a round of 10, 25 or 50 pitches or
+until you step out, and which of your hitters steps in. F makes the machine faster, L slower,
+S tells you how you're doing, Q steps out. Points: a home run 50, a line drive 25, a fly ball
+10, a ground ball 5, a foul 2, and laying off a ball 5. Your best round and longest hit are kept.
 
 ## Real baseball
 
@@ -45,7 +55,9 @@ stand. Every step waits for you. It is on the home screen any time (key 7).
   and stories, the stadium announcer calls each batter, and the umpire calls balls and
   strikes. Vendors walk the aisles. On Linux and Windows they are Piper AI voices, which run
   on your own computer; each is downloaded the first time (60 to 120 MB). You choose the
-  voice for each job in Settings. On Android they are your phone's voices.
+  voice for each job in Settings. On Android they are your phone's voices. Or choose, in
+  Settings, to have your screen reader's voice call the game (Linda, Orca on Sona, NVDA, JAWS,
+  Narrator, TalkBack), or the computer's own voice.
 - **Concession stand:** press C any time. Hot dogs, peanuts, popcorn, nachos, soft pretzels,
   pizza, caramel corn, cotton candy, ice cream in a little helmet, soda, lemonade and water.
   You start with 40 dollars; a win earns 10 more, a loss 4, and each of your home runs 2.
@@ -65,7 +77,8 @@ stand. Every step waits for you. It is on the home screen any time (key 7).
 
 ## Keys
 
-- Home: 1 play ball, 2 manage, 3 standings, 4 my team's stats, 5 league leaders, 6 settings, 7 tutorial.
+- Home: 1 play ball, 2 manage, 3 standings, 4 my team's stats, 5 league leaders, 6 settings,
+  7 tutorial, 8 just bat, 9 just pitch, 0 batting cages.
 - Anywhere: F1 help, F2 app voice, F3 sounds, F4 crowd, Escape back.
 
 ## Install

@@ -34,3 +34,4 @@ body.contrast { --bg: #000; --fg: #fff; --card: #000; --line: #ffde00; --focus: 
 body.contrast #status { background: #111; }
 body.contrast select { background: #000; color: #fff; }
 body.contrast button.main { background: #ffde00; color: #000; }
+.sr { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }

@@ -121,4 +121,57 @@ test("the tutorial: sounds, batting practice, taking a ball, pitching and the ma
   assert(x.over && s.tutorial === true, "finished at step " + x.step);
   assert(pitches >= 9, "pitches heard: " + pitches);
 });
+
+// A player who plays like a person: swings on time at strikes, throws when the meter is near the top.
+function playOut(g, maxTicks) {
+  let ev = [];
+  for (let i = 0; i < (maxTicks || 400000) && !g.over; i++) {
+    if (g.flight && BB.userBats(g) && !g.flight.swung && g.flight.inZone && g.flight.t >= g.flight.cross - 0.02) ev = ev.concat(BB.gameKey(g, "swing", g.t));
+    if (BB.userPitches(g) && g.phase === "waitchoice") { if (!g.meter) BB.gameKey(g, "space"); else if (BB.meterPos(g) > 0.95) BB.gameKey(g, "space"); }
+    ev = ev.concat(BB.gameTick(g, 0.02, false));
+  }
+  return ev;
+}
+test("just bat: you bat, the computer pitches for you, and the game ends", () => {
+  const s = BB.newSeason("otters", 10, 4), g = BB.newGame(s, { mode: "bat", seed: 21 });
+  BB.gameStart(g); let batted = 0, asked = 0;
+  for (let i = 0; i < 600000 && !g.over; i++) {
+    if (BB.userPitches(g)) asked++;
+    if (g.flight && BB.userBats(g)) { batted++; if (!g.flight.swung && g.flight.inZone && g.flight.t >= g.flight.cross - 0.02) BB.gameKey(g, "swing", g.t); }
+    BB.gameTick(g, 0.02, false);
+  }
+  assert(g.over, "the game ended"); assert(batted > 0, "you batted"); assert.strictEqual(asked, 0, "you never had to pitch");
+  assert.strictEqual(BB.gameButtons(g).length, 6);
+});
+test("just pitch: you pitch, the computer bats for you, and the game ends", () => {
+  const s = BB.newSeason("otters", 10, 4), g = BB.newGame(s, { mode: "pitch", seed: 22 });
+  BB.gameStart(g); let pitched = 0, batTurns = 0;
+  for (let i = 0; i < 600000 && !g.over; i++) {
+    if (g.flight && BB.userBats(g)) batTurns++;
+    if (BB.userPitches(g) && g.phase === "waitchoice") { if (!g.meter) { BB.gameKey(g, "space"); pitched++; } else if (BB.meterPos(g) > 0.95) BB.gameKey(g, "space"); }
+    BB.gameTick(g, 0.02, false);
+  }
+  assert(g.over, "the game ended"); assert(pitched > 20, "you pitched " + pitched); assert.strictEqual(batTurns, 0, "you never had to bat");
+});
+test("the batting cages: a machine pitches, a good hitter scores, a round ends, records are kept", () => {
+  const s = BB.newSeason("otters", 10, 4);
+  const g = BB.newGame(s, { mode: "cage", seed: 5, machine: { type: "FB", speed: 70, total: 20 } });
+  const start = BB.gameStart(g); assert(start.some(e => /batting cages/.test(e.say || "")));
+  assert(BB.myBatting(g) && BB.userBats(g), "you bat in the cage");
+  const ev = playOut(g, 200000);
+  assert(g.over && g.cage.pitches === 20, "a round of 20: " + g.cage.pitches);
+  assert(g.cage.hits >= 5, "a careful hitter gets hits: " + g.cage.hits);
+  assert(g.cage.hr < g.cage.hits * 0.6, "home runs are special: " + g.cage.hr + " of " + g.cage.hits);
+  assert(ev.some(e => /^bat_/.test(e.sound || "")), "the bat cracks");
+  assert(s.cage && s.cage.sessions === 1 && s.cage.bestPoints === g.cage.points, "records kept");
+  assert(Object.keys(s.stats).length === 0, "nothing counts in the season stats");
+  console.log("     cage: " + BB.cageLines(g).slice(0, 2).join(" "));
+  const g2 = BB.newGame(s, { mode: "cage", seed: 6, machine: { type: "mix", speed: 90 } });
+  BB.gameStart(g2); BB.gameKey(g2, "faster"); assert.strictEqual(g2.machine.speed, 95);
+  BB.gameKey(g2, "slower"); BB.gameKey(g2, "slower"); assert.strictEqual(g2.machine.speed, 85);
+  for (let i = 0; i < 3000 && g2.cage.pitches < 3; i++) BB.gameTick(g2, 0.02, false);
+  assert.strictEqual(g2.cage.lookStrikes + g2.cage.goodTakes, g2.cage.pitches, "no swing: balls and strikes go by");
+  BB.gameKey(g2, "stop"); assert(g2.over && s.cage.sessions === 2, "stepping out ends it");
+  assert.deepStrictEqual(BB.gameButtons(g2).map(b => b.action), ["swing", "power", "situation", "faster", "slower", "stop"]);
+});
 console.log(passed + " tests passed" + (process.exitCode ? ", some FAILED" : ""));

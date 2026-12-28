@@ -46,6 +46,13 @@ function field(p, g, w, h, contrast) {
 function scoreboard(p, g, w, contrast) {
   p.rect(8, 8, w - 16, 76, contrast ? [0, 0, 0] : BOARD);
   var a = g.away, hm = g.home, col = contrast ? [1, 1, 0] : CHALK;
+  if (g.cage) {
+    var c = g.cage;
+    p.text("BATTING CAGE", 20, 36, 18, col); p.text(String(c.points), w * 0.42, 36, 22, YELLOW, "center"); p.text("POINTS", w * 0.42, 70, 13, col, "center");
+    p.text("PITCH " + c.pitches + (g.machine.total ? " OF " + g.machine.total : ""), w * 0.62, 36, 16, col, "center"); p.text(g.machine.speed + " MPH", w * 0.62, 70, 14, col, "center");
+    p.text("HITS " + c.hits + "  HR " + c.hr, w * 0.84, 36, 14, col, "center"); p.text("LONGEST " + c.best + " FT", w * 0.84, 70, 13, col, "center");
+    return;
+  }
   p.text(a.team.name.toUpperCase(), 20, 36, 18, col); p.text(String(a.runs), w * 0.42, 36, 22, YELLOW, "center");
   p.text(hm.team.name.toUpperCase(), 20, 70, 18, col); p.text(String(hm.runs), w * 0.42, 70, 22, YELLOW, "center");
   p.text((g.top ? "TOP " : "BOT ") + g.inning, w * 0.6, 36, 18, col, "center");

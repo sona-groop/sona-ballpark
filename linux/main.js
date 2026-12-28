@@ -45,12 +45,13 @@ const ROLES = [
 const PIPER_VOICES = [["en_US-ryan-high", "Ryan, United States"], ["en_US-joe-medium", "Joe, United States"], ["en_US-hfc_male-medium", "Hal, United States"], ["en_US-kristin-medium", "Kristin, United States"],
   ["en_US-lessac-medium", "Lessac, United States"], ["en_US-amy-medium", "Amy, United States"], ["en_US-hfc_female-medium", "Faith, United States"], ["en_GB-alan-medium", "Alan, England"],
   ["en_GB-northern_english_male-medium", "Northern English man"], ["en_GB-cori-high", "Cori, England"]];
-const DEFAULTS = { mode: "play", difficulty: "Normal", pace: "normal", speech: true, speakMenus: null, announcers: true, piper: true, voices: {}, callRate: 1, rate: 1,
+const DEFAULTS = { mode: "play", difficulty: "Normal", pace: "normal", speech: true, speakMenus: null, announcers: true, piper: true, voiceKind: "", cage: { type: "FB", speed: 70, total: 25, batter: "" }, voices: {}, callRate: 1, rate: 1,
   sounds: true, volume: 85, crowd: true, crowdVolume: 45, music: true, pictures: true, large: false, contrast: false };
 function fill(s) {
   s = s && typeof s === "object" ? s : {};
   for (const k in DEFAULTS) if (!(k in s) || (typeof s[k] !== typeof DEFAULTS[k] && DEFAULTS[k] !== null)) s[k] = JSON.parse(JSON.stringify(DEFAULTS[k]));
   for (const r of ROLES) if (!s.voices[r.id]) s.voices[r.id] = r.voice;
+  if (["piper", "reader", "system"].indexOf(s.voiceKind) < 0) s.voiceKind = s.piper === false ? "system" : "piper";
   if (s.speakMenus === null) s.speakMenus = !screenReaderRunning();
   return s;
 }
@@ -75,6 +76,14 @@ class Speaker {
   }
   send(line) { if (!this.pipe) return; try { this.pipe.write_all(new TextEncoder().encode(line + "\n"), null); } catch (e) { this.pipe = null; } }
   say(text, urgent, rate) { this.send("SAY " + Math.round(175 * (rate || 1)) + " " + (urgent ? 1 : 0) + " " + String(text).replace(/\s+/g, " ")); }
+  // The screen reader says it (on Sona, Linda takes it from the agent speech socket). The helper falls back to the computer voice.
+  reader(text, rate) {
+    return new Promise(res => {
+      if (!this.pipe) { GLib.timeout_add(GLib.PRIORITY_DEFAULT, SILENT ? 10 : 400, () => { res(); return false; }); return; }
+      const id = String(this.next++); this.waiting[id] = res;
+      this.send("READER " + id + " " + Math.round(175 * (rate || 1)) + " " + String(text).replace(/\s+/g, " "));
+    });
+  }
   read(text, rate) {
     return new Promise(res => {
       if (!this.pipe) { GLib.timeout_add(GLib.PRIORITY_DEFAULT, SILENT ? 10 : 400, () => { res(); return false; }); return; }
@@ -101,11 +110,36 @@ class Sounds {
     if (TEST_AUDIO) { const sink = Gst.ElementFactory.make("fakesink", null); sink.set_property("sync", true); pb.set_property("audio-sink", sink); }
     return pb;
   }
-  start(path, vol, done) {
-    const pb = this.bin(path, vol); if (!pb) { if (done) done(); return null; }
+  // Players are kept and used again. A new GStreamer player for every sound keeps its files open
+  // until JavaScript frees it, and a long game ran out of open files: then sounds and announcers
+  // stopped, and the game waited for them forever.
+  player() {
+    const idle = this.idle || (this.idle = []);
+    if (idle.length) return idle.pop();
+    const pb = Gst.ElementFactory.make("playbin", null); if (!pb) return null;
+    if (TEST_AUDIO) { const sink = Gst.ElementFactory.make("fakesink", null); sink.set_property("sync", true); pb.set_property("audio-sink", sink); }
+    const ent = { pb, done: null };
     const bus = pb.get_bus(); bus.add_signal_watch();
-    bus.connect("message", (_b, msg) => { if (msg.type === Gst.MessageType.EOS || msg.type === Gst.MessageType.ERROR) { pb.set_state(Gst.State.NULL); bus.remove_signal_watch(); this.playing.delete(pb); if (done) done(); } });
-    this.playing.add(pb); pb.set_state(Gst.State.PLAYING);
+    bus.connect("message", (_b, msg) => { if (msg.type === Gst.MessageType.EOS || msg.type === Gst.MessageType.ERROR) this.halt(pb); });
+    pb._ent = ent; return ent;
+  }
+  // Stops a sound, says it is done, and puts its player back.
+  halt(pb) {
+    if (!pb || !pb._ent || !this.playing.has(pb)) return;
+    const ent = pb._ent, done = ent.done; ent.done = null;
+    pb.set_state(Gst.State.NULL); this.playing.delete(pb);
+    if (pb === this.pitchBin) this.pitchBin = null;
+    if (this.idle.length < 24) this.idle.push(ent);
+    if (done) done();
+  }
+  start(path, vol, done) {
+    // At most 20 sounds at once: the oldest stops for a new one, so there are never more players than that.
+    if (this.playing.size >= 20) this.halt(this.playing.values().next().value);
+    const ent = this.player(); if (!ent) { if (done) done(); return null; }
+    const pb = ent.pb; ent.done = done || null;
+    pb.set_property("uri", GLib.filename_to_uri(path, null)); pb.set_property("volume", Math.max(0, Math.min(1.5, vol)));
+    this.playing.add(pb);
+    if (pb.set_state(Gst.State.PLAYING) === Gst.StateChangeReturn.FAILURE) { this.halt(pb); return null; }
     return pb;
   }
   play(name, vol) {
@@ -148,7 +182,7 @@ class Sounds {
     this.crowdBin.set_property("volume", vol);
   }
   stopCrowd() { if (this.crowdBin) { this.crowdBin.set_state(Gst.State.NULL); this.crowdBus.remove_signal_watch(); this.crowdBin = null; } }
-  stopAll() { for (const pb of this.playing) pb.set_state(Gst.State.NULL); this.playing.clear(); this.stopCrowd(); if (this.maker) this.maker.force_exit(); }
+  stopAll() { for (const pb of [...this.playing]) this.halt(pb); this.stopCrowd(); if (this.maker) this.maker.force_exit(); }
 }
 
 // ---- The announcers: Piper AI voices, one for each job in the booth ---------------------------------------------------------
@@ -178,11 +212,22 @@ function findPiper() {
   const onPath = GLib.find_program_in_path("piper"); if (onPath && isPiper(onPath)) return onPath;
   return null;
 }
+// The Piper engine of 2023 (the one downloaded for Arch, Debian, Ubuntu and Fedora) refuses voice
+// files that list two-letter sounds such as "aɪ", which newer voices (Joe, Hal) do. It gets a copy without them.
+function isOldPiper(path) { const dir = GLib.path_get_dirname(path); return ["libpiper_phonemize.so.1", "piper_phonemize.dll"].some(f => GLib.file_test(GLib.build_filenamev([dir, f]), GLib.FileTest.EXISTS)); }
+function oldConfig(model) {
+  const out = GLib.build_filenamev([VOICE_DIR, GLib.path_get_basename(model) + ".old.json"]);
+  if (GLib.file_test(out, GLib.FileTest.EXISTS)) return out;
+  const c = JSON.parse(readText(model + ".json")), m = c.phoneme_id_map || {};
+  for (const k of Object.keys(m)) if ([...k].length !== 1) delete m[k];
+  GLib.mkdir_with_parents(VOICE_DIR, 0o755); GLib.file_set_contents(out + ".part", JSON.stringify(c)); GLib.rename(out + ".part", out);
+  return out;
+}
 function voiceUrl(id) { const m = /^([a-z]{2})_([A-Z]{2})-(.+)-(x_low|low|medium|high)$/.exec(id || ""); return m ? "https://huggingface.co/rhasspy/piper-voices/resolve/main/" + m[1] + "/" + m[1] + "_" + m[2] + "/" + m[3] + "/" + m[4] + "/" + id + ".onnx" : null; }
 class Booth {
   constructor(win) { this.win = win; this.piper = SILENT ? null : findPiper(); this.queue = []; this.playing = false; this.token = 0; this.cur = null; this.getting = {}; this.made = new Map(); this.spoken = 0; }
   role(id) { return ROLES.find(r => r.id === id) || ROLES[0]; }
-  usePiper() { return !!this.piper && this.win.S.piper && !SILENT; }
+  usePiper() { return this.voiceKind() === "piper"; }
   model(voice) {
     const m = GLib.build_filenamev([VOICE_DIR, voice + ".onnx"]);
     if (GLib.file_test(m, GLib.FileTest.EXISTS) && GLib.file_test(m + ".json", GLib.FileTest.EXISTS)) return Promise.resolve(m);
@@ -203,7 +248,9 @@ class Booth {
     const p = this.model(voice).then(model => new Promise((res, rej) => {
       GLib.mkdir_with_parents(CALLS_DIR, 0o700);
       try {
-        const proc = Gio.Subprocess.new([this.piper, "--model", model, "--output_file", out + ".part.wav", "--length_scale", String(Math.round(1000 / rate) / 1000), "--sentence_silence", "0.15"],
+        const args = [this.piper, "--model", model, "--output_file", out + ".part.wav", "--length_scale", String(Math.round(1000 / rate) / 1000), "--sentence_silence", "0.15"];
+        if (isOldPiper(this.piper)) args.push("--config", oldConfig(model));
+        const proc = Gio.Subprocess.new(args,
           Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
         proc.communicate_utf8_async(String(text).replace(/\s+/g, " ") + "\n", null, (pr, r) => {
           try { pr.communicate_utf8_finish(r); } catch (e) { rej(e); return; }
@@ -219,26 +266,37 @@ class Booth {
   }
   add(text, who) { if (!this.win.S.announcers) { this.win.status(text); return; } this.queue.push({ text, who }); this.pump(); }
   busy() { return this.playing || this.queue.length > 0; }
+  // How long a line may take to say, at most. Nothing ever waits longer than this, so a sound that
+  // never says it finished cannot stop the game.
+  limit(text, rate) { return Math.round((2 + String(text).split(/\s+/).length * 0.5 / (rate || 1)) * 1000); }
+  wait(p, ms) { return new Promise(res => { let fin = false; const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => { if (!fin) { fin = true; res("late"); } return false; }); p.then(v => { if (!fin) { fin = true; GLib.source_remove(id); res(v); } }, () => { if (!fin) { fin = true; GLib.source_remove(id); res("failed"); } }); }); }
   async pump() {
     if (this.playing) return; this.playing = true; const my = this.token;
     while (this.queue.length && my === this.token) {
       const item = this.queue.shift(); this.win.status(item.text);
+      const rate = this.win.S.callRate * this.role(item.who).rate, kind = this.voiceKind();
       let said = false;
-      if (this.usePiper()) {
-        if (this.queue[0]) this.synth(this.queue[0].text, this.queue[0].who).catch(() => {});
-        try {
-          const path = await this.synth(item.text, item.who);
+      try {
+        if (kind === "piper") {
+          if (this.queue[0]) this.synth(this.queue[0].text, this.queue[0].who).catch(() => {});
+          // A line not made yet (the first time, or while a voice downloads) is said by the computer voice instead of keeping the game waiting.
+          const path = await this.wait(this.synth(item.text, item.who), 6000);
           if (my !== this.token) break;
-          await new Promise(res => { if (!this.win.sounds.ok) { res(); return; } this.cur = this.win.sounds.start(path, Math.min(1.2, this.win.S.volume / 75), res); if (!this.cur) res(); });
-          said = true;
-        } catch (e) { if (TEST_AUDIO) log("announcer fell back: " + e); }
-      }
-      if (!said && my === this.token) await this.win.speaker.read(item.text, this.win.S.callRate * this.role(item.who).rate);
+          if (typeof path === "string" && path !== "late" && path !== "failed") {
+            await this.wait(new Promise(res => { if (!this.win.sounds.ok) { res(); return; } this.cur = this.win.sounds.start(path, Math.min(1.2, this.win.S.volume / 75), res); if (!this.cur) res(); }), this.limit(item.text, rate) + 4000);
+            said = true;
+          } else if (TEST_AUDIO) log("announcer fell back: " + path);
+        } else if (kind === "reader") { await this.wait(this.win.speaker.reader(item.text, rate), this.limit(item.text, rate) + 4000); said = true; }
+        if (!said && my === this.token) await this.wait(this.win.speaker.read(item.text, rate), this.limit(item.text, rate) + 4000);
+      } catch (e) { log("announcer: " + e); }
+      if (this.cur) { const c = this.cur; this.cur = null; this.win.sounds.halt(c); }
       this.spoken++;
     }
     this.cur = null; this.playing = false;
   }
-  stop() { this.token++; this.queue.length = 0; if (this.cur) { try { this.cur.set_state(Gst.State.NULL); } catch (e) { /* done */ } } this.cur = null; this.playing = false; this.win.speaker.stop(); }
+  // "piper": the AI voices. "reader": your screen reader says the calls. "system": the computer's voice.
+  voiceKind() { const k = this.win.S.voiceKind; if (SILENT) return "system"; return k === "reader" ? "reader" : k === "system" || !this.piper ? "system" : "piper"; }
+  stop() { this.token++; this.queue.length = 0; if (this.cur) { const c = this.cur; this.cur = null; this.win.sounds.halt(c); } this.playing = false; this.win.speaker.stop(); }
 }
 
 // Cairo pen for the field picture.
@@ -345,6 +403,9 @@ class Win {
     if (play) play.get_style_context().add_class("main");
     const items = [this.label(rec.w + " wins and " + rec.l + " losses. " + BB.dollars(s.money) + " for snacks.", "money", true), this.label(next, "", true), play,
       over ? null : this.button("_2. Manage this game: you run the team, the announcers call it", () => this.beforeGame(() => this.startGame("manage")), "Key 2"),
+      over ? null : this.button("_8. Just bat: you bat, the computer pitches for your team", () => this.beforeGame(() => this.startGame("bat")), "Key 8"),
+      over ? null : this.button("_9. Just pitch: you pitch, the computer bats for your team", () => this.beforeGame(() => this.startGame("pitch")), "Key 9"),
+      this.button("_0. Batting cages: hit against a pitching machine, as long as you like", () => this.cagePage(), "Key 0"),
       this.button("_3. Standings", () => this.listPage("Standings", BB.standings(s).concat(["", BB.snackText(s)])), "Key 3"),
       this.button("_4. My team's stats", () => this.listPage("My team's stats", BB.teamStats(s, s.myTeam)), "Key 4"),
       this.button("_5. League leaders", () => this.listPage("League leaders", BB.leaders(s)), "Key 5"),
@@ -363,7 +424,7 @@ class Win {
   // ---- The game
   startGame(mode) {
     this.speaker.stop(); this.booth.stop();
-    this.game = BB.newGame(this.season, { mode, difficulty: this.S.difficulty, pace: this.S.pace, seed: (Date.now() & 0x7fffffff) || 1 });
+    this.game = BB.newGame(this.season, { mode, difficulty: this.S.difficulty, pace: this.S.pace, seed: (Date.now() & 0x7fffffff) || 1, machine: this.S.cage });
     this.gamePage();
     this.run(BB.gameStart(this.game));
     this.last = GLib.get_monotonic_time();
@@ -377,10 +438,12 @@ class Win {
     const flow = new Gtk.FlowBox({ selection_mode: Gtk.SelectionMode.NONE, max_children_per_line: 6, min_children_per_line: 3, homogeneous: true });
     this.gameButtons = BB.gameButtons(g).map((def, i) => { const b = new Gtk.Button({ label: def.label }); b.get_child().set_line_wrap(true); b.connect("clicked", () => this.act(i)); this.name(b, def.label); flow.add(b); return b; });
     const row = new Gtk.Box({ spacing: 8, homogeneous: true });
-    row.pack_start(this.button("_Concession stand (C)", () => this.standPage(), "Key C"), true, true, 0);
-    row.pack_start(this.button("Bo_x score (X)", () => this.listPage("Box score", BB.boxScore(this.game), () => this.backToGame()), "Key X"), true, true, 0);
-    row.pack_start(this.button("_Leave the game (Escape)", () => this.leaveGame(), "Key Escape"), true, true, 0);
-    this.page("game", BB.teamName(g.away.team) + " at " + BB.teamName(g.home.team), [this.S.pictures ? da : null, flow, row], this.gameButtons[0], () => this.leaveGame());
+    if (g.mode !== "cage") {
+      row.pack_start(this.button("_Concession stand (C)", () => this.standPage(), "Key C"), true, true, 0);
+      row.pack_start(this.button("Bo_x score (X)", () => this.listPage("Box score", BB.boxScore(this.game), () => this.backToGame()), "Key X"), true, true, 0);
+    }
+    row.pack_start(this.button(g.mode === "cage" ? "_Leave the cage (Escape)" : "_Leave the game (Escape)", () => this.leaveGame(), "Key Escape"), true, true, 0);
+    this.page("game", g.mode === "cage" ? "The batting cages" : BB.teamName(g.away.team) + " at " + BB.teamName(g.home.team), [this.S.pictures ? da : null, flow, row], this.gameButtons[0], () => this.leaveGame());
     this.area = da; this.btnLabels = [];
   }
   backToGame() { this.gamePage(); this.last = GLib.get_monotonic_time(); if (!this.timer) this.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 20, () => this.tick()); this.say("Back to the game.", true); }
@@ -394,7 +457,9 @@ class Win {
   tick() {
     const g = this.game, x = this.tut; if (!g && !x) { this.timer = 0; return false; }
     const now = GLib.get_monotonic_time(), dt = Math.min(0.2, (now - this.last) / 1e6); this.last = now;
-    this.run(g ? BB.gameTick(g, dt * (this.fastForward || 1), this.booth.busy()) : BB.tutorialTick(x, dt, this.booth.busy()));
+    // An error must never stop the game's clock: it is written to the log, and the game goes on.
+    try { this.run(g ? BB.gameTick(g, dt * (this.fastForward || 1), this.booth.busy()) : BB.tutorialTick(x, dt, this.booth.busy())); }
+    catch (e) { this.errors = (this.errors || 0) + 1; logError(e, "game tick"); if (this.errors > 50) { this.timer = 0; this.say("Sorry, something went wrong in the game. Your season is saved.", true); return false; } }
     return true;
   }
   // ---- The tutorial, offered before the first game
@@ -419,6 +484,7 @@ class Win {
   // In the tutorial, Space means "swing", "go on", or "the meter", whichever the step needs.
   tutMain() { const x = this.tut, st = x && BB.TUTORIAL[x.step]; if (!st) return null; if (st.type === "pitch" && st.want === "meter") return "space"; if (st.type === "say" || st.type === "demo") return x.flight ? "swing" : "space"; return null; }
   run(evs) {
+    this.evCount = (this.evCount || 0) + (evs ? evs.length : 0);
     for (const e of evs) {
       if (e.sound) this.sounds.play(e.sound, e.vol);
       if (e.pitch) this.sounds.pitch(e.pitch);
@@ -433,16 +499,42 @@ class Win {
     const g = this.game; if (!g || this.pageId !== "game") return;
     BB.gameButtons(g).forEach((def, i) => { const b = this.gameButtons[i]; if (b && b.get_label() !== def.label) { b.set_label(def.label); this.name(b, def.label); } });
     if (this.area) this.area.queue_draw();
-    if (g.over && !g.shown) { g.shown = true; this.persist(); GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => { if (this.game === g) this.finalPage(); return false; }); }
+    if (g.over && !g.shown) { g.shown = true; this.persist(); GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => { if (this.game === g) { if (g.mode === "cage") this.cageFinal(); else this.finalPage(); } return false; }); }
   }
   stopGame() { if (this.timer) GLib.source_remove(this.timer); this.timer = 0; this.booth.stop(); this.sounds.crowd(0); }
-  leaveGame() { const g = this.game; this.stopGame(); this.game = null; this.homePage(g && !g.over ? "You left the game. It will be played again next time." : undefined); }
+  leaveGame() {
+    const g = this.game;
+    if (g && g.mode === "cage") { if (!g.over) this.run(BB.gameKey(g, "stop")); this.persist(); this.stopGame(); this.game = null; this.cagePage("You step out of the cage. " + (g.cageSummary ? g.cageSummary[0] : "")); return; }
+    this.stopGame(); this.game = null; this.homePage(g && !g.over ? "You left the game. It will be played again next time." : undefined);
+  }
+  // ---- The batting cages: a pitching machine, and nothing counts
+  cagePage(note) {
+    this.stopGame(); this.game = null;
+    const s = this.season, C = this.S.cage, team = s.teams[s.myTeam], rec = s.cage;
+    const hitters = team.order.map(id => BB.findPlayer(team, id)).filter(Boolean);
+    const go = this.button("_Step into the cage", () => this.startGame("cage")); go.get_style_context().add_class("main");
+    this.cageGo = go;
+    this.page("cages", "The batting cages", [this.label("A pitching machine throws to you. Nothing counts in your season, so swing away. Points: a home run 50, a line drive 25, a fly ball 10, a ground ball 5, a foul 2, and laying off a ball 5.", "", true),
+      rec ? this.label("Your records: best round " + rec.bestPoints + " points, longest hit about " + rec.bestDistance + " feet, " + rec.homeRuns + " home runs in " + rec.sessions + (rec.sessions === 1 ? " round." : " rounds."), "money", true) : null,
+      this.choose("_Pitches:", [["FB", "Fastballs only"], ["mix", "Every kind: fastballs, sliders, curveballs and changeups"]], C.type, v => { C.type = v; }),
+      this.choose("Machine _speed:", [[55, "Slow: 55 miles an hour"], [70, "Medium: 70"], [85, "Fast: 85"], [95, "Big-league: 95"]], C.speed, v => { C.speed = +v; }),
+      this.choose("_Round:", [[10, "10 pitches"], [25, "25 pitches"], [50, "50 pitches"], [0, "Until I step out"]], C.total, v => { C.total = +v; }),
+      this.choose("_Batter:", [["", "Your best hitter at the top of the order"]].concat(hitters.map(p => [p.id, p.name + ", " + BB.POS_NAME[p.pos]])), C.batter, v => { C.batter = v; }),
+      go, this.button("_Back", () => this.homePage())], go, () => this.homePage());
+    this.say((note ? note + " " : "") + "The batting cages. Choose the pitches, the speed and how many, then step into the cage.", true);
+  }
+  cageFinal() {
+    const g = this.game; if (this.timer) { GLib.source_remove(this.timer); this.timer = 0; }
+    const again = this.button("_Another round", () => this.startGame("cage")); again.get_style_context().add_class("main");
+    this.page("final", "The end of the round", (g.cageSummary || []).map(l => this.label(l, "", true)).concat([again, this.button("_Change the machine", () => this.cagePage()), this.button("_Home", () => this.homePage())]), again, () => this.cagePage());
+  }
   finalPage() {
     const g = this.game, s = this.season;
     if (this.timer) { GLib.source_remove(this.timer); this.timer = 0; }
     const next = BB.seasonOver(s) ? null : this.button("_Next game: play ball", () => this.startGame("play"));
     if (next) next.get_style_context().add_class("main");
-    this.page("final", "Final: " + BB.scoreText(g), [this.label(BB.dollars(s.money) + " for snacks.", "money", true), next, this.button("Next game: _manage it", () => this.startGame("manage")), this.button("_Home", () => this.homePage()),
+    this.page("final", "Final: " + BB.scoreText(g), [this.label(BB.dollars(s.money) + " for snacks.", "money", true), next, this.button("Next game: _manage it", () => this.startGame("manage")),
+      BB.seasonOver(s) ? null : this.button("Next game: just _bat", () => this.startGame("bat")), BB.seasonOver(s) ? null : this.button("Next game: just _pitch", () => this.startGame("pitch")), this.button("_Home", () => this.homePage()),
       this.label("Box score", "title")].concat(BB.boxScore(g).map(l => this.label(l || " ", "", !!l))), next, () => this.homePage());
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 4000, () => { this.sounds.crowd(0); return false; });
   }
@@ -468,7 +560,7 @@ class Win {
     this.page("settings", "Settings", [first,
       this.choose("_Pace when you manage:", [["normal", "Every pitch called"], ["fast", "Faster: short calls"]], S.pace, v => { S.pace = v; }),
       this.check("_Announcers call the game", S.announcers, v => { S.announcers = v; }), piperNote,
-      this.check("Use the natural AI _voices (Piper). They download the first time, about 60 MB each.", S.piper, v => { S.piper = v; })]
+      this.choose("Announcers' _voice:", [["piper", "AI voices (Piper), a different voice for each announcer"], ["reader", "Your screen reader's voice"], ["system", "The computer's voice"]], S.voiceKind, v => { S.voiceKind = v; S.piper = v === "piper"; this.booth.stop(); this.booth.add(v === "reader" ? "Your screen reader now calls the game." : v === "system" ? "The computer's voice now calls the game." : "The AI voices now call the game.", "pbp"); })]
       .concat(ROLES.map(r => this.choose(r.name + "'s voice:", PIPER_VOICES, S.voices[r.id], v => { S.voices[r.id] = v; this.booth.add("This is the " + r.name.toLowerCase() + ".", r.id); })),
         [this.choose("Announcers' _speed:", [[0.85, "Slow"], [1, "Normal"], [1.15, "Fast"], [1.3, "Very fast"]], S.callRate, v => { S.callRate = +v; }),
           this.check("Sound _effects", S.sounds, v => { S.sounds = v; }), this.choose("Sound v_olume:", [[50, "Quiet"], [70, "Medium"], [85, "Loud"], [100, "Loudest"]], S.volume, v => { S.volume = +v; this.sounds.play("glove"); }),
@@ -499,7 +591,8 @@ class Win {
     const s = this.season;
     if (this.pageId === "home" && s) {
       const map = { "7": () => this.startTutorial(() => this.homePage()), "1": () => BB.todaysGame(s) && this.beforeGame(() => this.startGame("play")), "2": () => BB.todaysGame(s) && this.beforeGame(() => this.startGame("manage")), "3": () => this.listPage("Standings", BB.standings(s).concat(["", BB.snackText(s)])),
-        "4": () => this.listPage("My team's stats", BB.teamStats(s, s.myTeam)), "5": () => this.listPage("League leaders", BB.leaders(s)), "6": () => this.settingsPage() };
+        "4": () => this.listPage("My team's stats", BB.teamStats(s, s.myTeam)), "5": () => this.listPage("League leaders", BB.leaders(s)), "6": () => this.settingsPage(),
+        "8": () => BB.todaysGame(s) && this.beforeGame(() => this.startGame("bat")), "9": () => BB.todaysGame(s) && this.beforeGame(() => this.startGame("pitch")), "0": () => this.cagePage() };
       if (map[k]) { map[k](); return true; } return false;
     }
     if (this.pageId === "tutorial" && this.tut) {
@@ -513,7 +606,8 @@ class Win {
       return false;
     }
     const g = this.game; if (this.pageId !== "game" || !g) return false;
-    const batting = g.mode === "play" && BB.myBatting(g), pitching = g.mode === "play" && !BB.myBatting(g);
+    const batting = BB.userBats(g), pitching = BB.userPitches(g);
+    if (g.mode === "cage" && { f: 1, l: 1, q: 1 }[k]) { this.key({ f: "faster", l: "slower", q: "stop" }[k]); return true; }
     let a = null;
     if (k === "space" || k === "Return" || k === "KP_Enter") a = batting ? (shift ? "power" : "swing") : pitching ? "space" : "go";
     else if ((k === "Shift_L" || k === "Shift_R") && batting) a = "power";
@@ -521,8 +615,8 @@ class Win {
     else if (pitching && /^KP_[1-9]$/.test(k)) a = "zone" + k.slice(3);
     else if (pitching && /^KP_(Up|Down|Left|Right|Home|End|Page_Up|Page_Down|Begin)$/.test(k)) a = "zone" + { KP_End: 1, KP_Down: 2, KP_Page_Down: 3, KP_Left: 4, KP_Begin: 5, KP_Right: 6, KP_Home: 7, KP_Up: 8, KP_Page_Up: 9 }[k];
     else if (pitching && /^(Up|Down|Left|Right)$/.test(k)) a = k.toLowerCase();
-    else if (k === "c") { this.standPage(); return true; }
-    else if (k === "x") { this.listPage("Box score", BB.boxScore(g), () => this.backToGame()); return true; }
+    else if (k === "c" && g.mode !== "cage") { this.standPage(); return true; }
+    else if (k === "x" && g.mode !== "cage") { this.listPage("Box score", BB.boxScore(g), () => this.backToGame()); return true; }
     else a = { t: "steal", b: "bunt", k: "take", w: "walk", p: "change", s: "situation", o: "count", n: "pitchinfo" }[k] || null;
     if (a) { this.key(a); return true; }
     return false;
@@ -546,7 +640,7 @@ async function selfTest(w) {
     if (x.meter && BB.meterPos(x) > 0.97) w.key("space");
     w.booth.stop(); w.run(BB.tutorialTick(x, 0.01, false)); if (i % 50 === 0) await pause(1);
   }
-  must(w.season.tutorial === true, "tutorial finished"); await pause(1200); must(w.pageId === "home", "home after the tutorial " + w.pageId);
+  must(w.season.tutorial === true, "tutorial finished"); for (let i = 0; i < 300 && w.pageId !== "home"; i++) { w.booth.stop(); await pause(100); } must(w.pageId === "home", "home after the tutorial " + w.pageId);
   await shot("l1-home");
   w.S.pace = "fast";
   const calls = parseInt(GLib.getenv("BP_SELFTEST_CALLS") || "0", 10);
@@ -562,10 +656,38 @@ async function selfTest(w) {
   const g = w.game; let n = 0;
   while (!g.over && n++ < 60000) w.run(BB.gameTick(g, 0.5, false));
   must(g.over, "the game ended"); await pause(1800); must(w.pageId === "final", "final page " + w.pageId); await shot("l3-final");
-  w.listPage("Standings", BB.standings(w.season)); w.settingsPage(); w.helpPage(); w.homePage();
+  // The batting cages, through the window's own buttons, and a game where you only bat.
+  w.S.cage.total = 10; w.cagePage(); await shot("l4-cages"); w.cageGo.clicked(); must(w.game && w.game.mode === "cage", "in the cage");
+  const cg = w.game;
+  for (let i = 0; i < 30000 && !cg.over; i++) { if (cg.flight && !cg.flight.swung && cg.flight.inZone && cg.flight.t >= cg.flight.cross - 0.02) w.key("swing"); w.booth.stop(); w.run(BB.gameTick(cg, 0.02, false)); if (i % 200 === 0) await pause(1); }
+  must(cg.over && cg.cage.pitches === 10, "a round of ten"); await pause(1800); must(w.pageId === "final", "the round's results: " + w.pageId); await shot("l5-cage-final");
+  must(w.season.cage && w.season.cage.sessions === 1, "cage records saved");
+  w.startGame("bat"); const bg = w.game; let asked = 0;
+  for (let i = 0; i < 200000 && !bg.over; i++) { if (BB.userPitches(bg)) asked++; if (bg.flight && BB.userBats(bg) && !bg.flight.swung && bg.flight.inZone && bg.flight.t >= bg.flight.cross - 0.02) w.key("swing"); w.booth.stop(); w.run(BB.gameTick(bg, 0.05, false)); if (i % 500 === 0) await pause(1); }
+  must(bg.over && asked === 0, "just bat: a whole game, and you never pitched");
+  await pause(1800);
+  w.S.voiceKind = "reader"; w.settingsPage(); w.listPage("Standings", BB.standings(w.season)); w.settingsPage(); w.helpPage(); w.homePage();
   must(GLib.file_test(SAVE, GLib.FileTest.EXISTS), "saved");
   for (let i = 0; i < 100 && !GLib.file_test(GLib.build_filenamev([SOUND_DIR, "register.wav"]), GLib.FileTest.EXISTS) && !SILENT; i++) await pause(100);
   print("SELFTEST OK played " + w.season.played + ", " + BB.standings(w.season)[0]);
+  w.quit();
+}
+// A long test (BP_SOAK=seconds): a real game at normal speed with the real announcers, watching
+// for the game stopping (nothing happening for 30 seconds) and for open files piling up.
+async function soakTest(w, seconds) {
+  const pause = ms => new Promise(r => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => { r(); return false; }));
+  const fds = () => { try { const d = Gio.File.new_for_path("/proc/self/fd").enumerate_children("standard::name", 0, null); let n = 0; while (d.next_file(null)) n++; return n; } catch (e) { return -1; } };
+  if (!w.season) w.season = BB.newSeason("otters", 20, 7); w.season.tutorial = true; w.S.pace = "normal"; w.startGame("manage");
+  let lastEv = -1, still = 0, maxFd = 0, stalls = 0;
+  for (let t = 0; t < seconds && w.game && !w.game.over; t += 5) {
+    await pause(5000);
+    const g = w.game; if (!g) break;
+    const f = fds(); maxFd = Math.max(maxFd, f);
+    if (w.evCount === lastEv) { still += 5; if (still === 30) { stalls++; print("SOAK STALL at " + t + " s: phase " + g.phase + ", announcers busy " + w.booth.busy() + ", timer " + (w.timer ? "on" : "off") + ", open files " + f); } } else still = 0;
+    lastEv = w.evCount;
+    if (t % 60 === 0) print("SOAK " + t + " s: inning " + g.inning + (g.top ? " top" : " bottom") + ", open files " + f + ", lines spoken " + w.booth.spoken);
+  }
+  print("SOAK DONE: most open files " + maxFd + ", stalls " + stalls + (w.game && w.game.over ? ", the game finished" : ""));
   w.quit();
 }
 const app = new Gtk.Application({ application_id: APP_ID, flags: Gio.ApplicationFlags.FLAGS_NONE });
@@ -573,6 +695,7 @@ let main = null;
 app.connect("activate", () => {
   if (main) { main.win.present(); return; }
   main = new Win(app);
+  if (GLib.getenv("BP_SOAK")) GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => { soakTest(main, parseInt(GLib.getenv("BP_SOAK"), 10)).catch(e => { print("SOAK FAILED " + e + "\n" + e.stack); main.quit(); }); return false; });
   if (GLib.getenv("BP_SELFTEST")) GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => { selfTest(main).catch(e => { print("SELFTEST FAILED " + e + "\n" + e.stack); main.quit(); }); return false; });
 });
 app.run([System.programInvocationName].concat(ARGV));
