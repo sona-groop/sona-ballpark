@@ -103,6 +103,7 @@ const booth = (() => {
     const key = S.voices[who] + "|" + S.callRate + "|" + text;
     if (cache.has(key)) return cache.get(key);
     const p = host.call("synth", { text, voice: S.voices[who], rate: S.callRate * role(who).rate }).then(r => toBuffer2(r.wav));
+    p.catch(() => cache.delete(key));
     cache.set(key, p); if (cache.size > 60) cache.delete(cache.keys().next().value);
     return p;
   }

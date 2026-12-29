@@ -224,6 +224,27 @@ function oldConfig(model) {
   return out;
 }
 function voiceUrl(id) { const m = /^([a-z]{2})_([A-Z]{2})-(.+)-(x_low|low|medium|high)$/.exec(id || ""); return m ? "https://huggingface.co/rhasspy/piper-voices/resolve/main/" + m[1] + "/" + m[1] + "_" + m[2] + "/" + m[3] + "/" + m[4] + "/" + id + ".onnx" : null; }
+// Each Piper takes about 100 megabytes, so at most two run at once and at most four lines wait. The
+// newest line goes first; older ones are dropped. Without this, lines skipped quickly piled up until
+// the computer ran out of memory and the screen reader lost its speech.
+const PIPER_MAX = 2, PIPER_WAIT = 4, piperJobs = [];
+let piperRunning = 0;
+function runPiper(args, text) { return new Promise((res, rej) => { piperJobs.push({ args, text, res, rej }); piperNext(); while (piperJobs.length > PIPER_WAIT) piperJobs.shift().rej(new Error("the line is not needed any more")); }); }
+function piperNext() {
+  while (piperRunning < PIPER_MAX && piperJobs.length) {
+    const job = piperJobs.pop(); let proc;
+    try { proc = Gio.Subprocess.new(job.args, Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE); } catch (e) { job.rej(e); continue; }
+    piperRunning++;
+    // One that never finishes is stopped after a minute, so it cannot hold its place forever.
+    let timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 60, () => { timer = 0; proc.force_exit(); return false; });
+    proc.communicate_utf8_async(job.text, null, (pr, r) => {
+      if (timer) GLib.source_remove(timer);
+      piperRunning--;
+      try { pr.communicate_utf8_finish(r); if (pr.get_successful()) job.res(); else job.rej(new Error("piper failed")); } catch (e) { job.rej(e); }
+      piperNext();
+    });
+  }
+}
 class Booth {
   constructor(win) { this.win = win; this.piper = SILENT ? null : findPiper(); this.queue = []; this.playing = false; this.token = 0; this.cur = null; this.getting = {}; this.made = new Map(); this.spoken = 0; }
   role(id) { return ROLES.find(r => r.id === id) || ROLES[0]; }
@@ -250,15 +271,11 @@ class Booth {
       try {
         const args = [this.piper, "--model", model, "--output_file", out + ".part.wav", "--length_scale", String(Math.round(1000 / rate) / 1000), "--sentence_silence", "0.15"];
         if (isOldPiper(this.piper)) args.push("--config", oldConfig(model));
-        const proc = Gio.Subprocess.new(args,
-          Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
-        proc.communicate_utf8_async(String(text).replace(/\s+/g, " ") + "\n", null, (pr, r) => {
-          try { pr.communicate_utf8_finish(r); } catch (e) { rej(e); return; }
-          if (!pr.get_successful()) { rej(new Error("piper failed")); return; }
+        runPiper(args, String(text).replace(/\s+/g, " ") + "\n").then(() => {
           GLib.rename(out + ".part.wav", out);
           const keep = GLib.getenv("BP_KEEP_WAV"); if (keep) { try { Gio.File.new_for_path(out).copy(Gio.File.new_for_path(GLib.build_filenamev([keep, who + "-" + Date.now() + ".wav"])), Gio.FileCopyFlags.OVERWRITE, null, null); } catch (e) { /* tests only */ } }
           res(out);
-        });
+        }).catch(rej);
       } catch (e) { rej(e); }
     })).finally(() => this.made.delete(key));
     this.made.set(key, p);

@@ -5,7 +5,7 @@
 
 stdenv.mkDerivation {
   pname = "sona-ballpark";
-  version = "1.2.1";
+  version = "1.2.2";
   src = lib.cleanSource ./.;
   nativeBuildInputs = [ wrapGAppsHook3 gobject-introspection ];
   buildInputs = [ gjs gtk3 at-spi2-core libsoup_3 glib-networking gsettings-desktop-schemas

@@ -8,6 +8,7 @@
 # With BP_SOAK=seconds it plays a real game at normal speed instead, and reports open files and any time the game stops.
 #   nix-shell -p gjs gtk3 libsoup_3 glib-networking gst_all_1.gstreamer gst_all_1.gst-plugins-base gst_all_1.gst-plugins-good xvfb dbus gobject-introspection --run 'bash tests/run-private-display-test.sh'
 set -euo pipefail
+echo 900 > /proc/self/oom_score_adj 2>/dev/null || true   # if memory runs out, this test stops first, not the screen reader
 cd "$(dirname "$0")/.."
 T=$(mktemp -d /tmp/bp-test.XXXXXX)
 trap 'kill ${XPID:-} 2>/dev/null || true; rm -rf "$T"' EXIT

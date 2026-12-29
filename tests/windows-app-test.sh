@@ -5,6 +5,7 @@
 # screen, in private folders, with all sound muted and the speech API turned off.
 #   nix-shell -p electron xvfb dbus --run 'BP_PIPER=/path/to/piper bash tests/windows-app-test.sh'
 set -euo pipefail
+echo 900 > /proc/self/oom_score_adj 2>/dev/null || true   # if memory runs out, this test stops first, not the screen reader
 cd "$(dirname "$0")/.."
 T=$(mktemp -d /tmp/bp-wt.XXXXXX)
 trap 'kill ${XPID:-} 2>/dev/null || true; rm -rf "$T"' EXIT
