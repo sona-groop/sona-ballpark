@@ -12,7 +12,7 @@
 //         { crowd: level }     { music: name }
 "use strict";
 var BB = (function () {
-var VERSION = "1.2.2";
+var VERSION = "1.2.3";
 var NAME = "Sona Ballpark";
 
 // ---- Random numbers (the same seed gives the same game, for tests) --------------------------------------
